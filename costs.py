@@ -197,14 +197,23 @@ tokens_per_month = st.sidebar.slider(
 )
 
 # Input/Output ratio slider
-input_output_ratio = st.sidebar.slider(
-    "Input/Output token ratio",
-    min_value=0.1,
-    max_value=10.0,
-    value=1.0,
+# Create a log scale slider centered on 1:1
+log_ratio = st.sidebar.slider(
+    "Input/Output token ratio (log scale)",
+    min_value=-2.0,  # 10^-2 = 0.01 (1:100)
+    max_value=2.0,   # 10^2 = 100 (100:1)
+    value=0.0,       # 10^0 = 1.0 (1:1)
     step=0.1,
-    help="Ratio of input tokens to output tokens (1.0 = equal split)"
+    help="Log scale: -2 = 1:100 (output heavy), 0 = 1:1 (equal), +2 = 100:1 (input heavy)"
 )
+input_output_ratio = 10 ** log_ratio
+
+# Display the calculated ratio in readable format
+if input_output_ratio >= 1:
+    ratio_display = f"1:{input_output_ratio:.1f}"
+else:
+    ratio_display = f"{1/input_output_ratio:.1f}:1"
+st.sidebar.write(f"**Current ratio:** {ratio_display}")
 
 # Max cost filter
 max_cost_per_1m = st.sidebar.slider(
@@ -239,119 +248,72 @@ try:
         
         filter_condition = " OR ".join(selected_conditions)
         
-        # Get top 50 most expensive models
-        top_50_costs = conn.execute(f"""
+        # Get all selected models with monthly cost calculation, group by provider/model to handle duplicates
+        all_costs = conn.execute(f"""
             SELECT 
                 provider,
                 model,
-                input_cost_per_1m,
-                output_cost_per_1m,
-                ({input_tokens} * input_cost_per_1m + {output_tokens} * output_cost_per_1m) as monthly_cost,
+                AVG(input_cost_per_1m) as input_cost_per_1m,
+                AVG(output_cost_per_1m) as output_cost_per_1m,
+                AVG({input_tokens} * input_cost_per_1m + {output_tokens} * output_cost_per_1m) as monthly_cost,
                 CONCAT(provider, ' - ', model) as provider_model
             FROM my_data
             WHERE input_cost_per_1m > 0 AND output_cost_per_1m > 0
               AND input_cost_per_1m <= {max_cost_per_1m}
               AND output_cost_per_1m <= {max_cost_per_1m}
               AND ({filter_condition})
-            ORDER BY monthly_cost DESC
-            LIMIT 50
+            GROUP BY provider, model
+            ORDER BY monthly_cost DESC, provider_model ASC
         """).fetchdf()
         
-        # Get bottom 50 least expensive models
-        bottom_50_costs = conn.execute(f"""
-            SELECT 
-                provider,
-                model,
-                input_cost_per_1m,
-                output_cost_per_1m,
-                ({input_tokens} * input_cost_per_1m + {output_tokens} * output_cost_per_1m) as monthly_cost,
-                CONCAT(provider, ' - ', model) as provider_model
-            FROM my_data
-            WHERE input_cost_per_1m > 0 AND output_cost_per_1m > 0
-              AND input_cost_per_1m <= {max_cost_per_1m}
-              AND output_cost_per_1m <= {max_cost_per_1m}
-              AND ({filter_condition})
-            ORDER BY monthly_cost ASC
-            LIMIT 50
-        """).fetchdf()
+        # Display explanation of what the bars represent
+        st.info(f"""
+        **What the bars represent:** Monthly cost based on {tokens_per_month:.1f}M tokens per month 
+        (Input: {input_tokens:.1f}M tokens, Output: {output_tokens:.1f}M tokens at {input_output_ratio:.1f}:1 ratio)
         
-        # Create side-by-side columns for the two graphs
-        col1, col2 = st.columns(2)
+        Formula: Monthly Cost = (Input tokens × Input cost per 1M) + (Output tokens × Output cost per 1M)
+        """)
         
-        # Color by provider function
-        def get_provider_colors(df):
-            colors = px.colors.qualitative.Set3
-            provider_colors = {}
-            unique_providers = df['provider'].unique()
-            for i, provider in enumerate(unique_providers):
-                provider_colors[provider] = colors[i % len(colors)]
-            return provider_colors
-        
-        # Top 50 graph
-        with col1:
-            if not top_50_costs.empty:
-                # Sort by monthly cost descending, then by model name for consistent ordering
-                top_50_sorted = top_50_costs.sort_values(['monthly_cost', 'provider_model'], ascending=[False, True]).reset_index(drop=True)
-                
-                # Use plotly express instead of go.Figure for proper ordering
-                fig_top = px.bar(
-                    top_50_sorted,
-                    x='provider_model',
-                    y='monthly_cost',
-                    color='provider',
-                    title='Most Expensive - Top 50',
-                    labels={'monthly_cost': 'Monthly Cost ($)', 'provider_model': 'Model'},
-                    text='monthly_cost'
-                )
-                
-                fig_top.update_traces(
-                    texttemplate='$%{text:.2f}',
-                    textposition='outside',
-                    hovertemplate='<b>%{x}</b><br>Monthly Cost: $%{y:.2f}<extra></extra>'
-                )
-                
-                fig_top.update_layout(
-                    xaxis_tickangle=-45,
-                    height=600,
-                    showlegend=False,
-                    xaxis_title='Model',
-                    yaxis_title='Monthly Cost ($)'
-                )
-                
-                st.plotly_chart(fig_top, use_container_width=True)
-        
-        # Bottom 50 graph
-        with col2:
-            if not bottom_50_costs.empty:
-                # Sort by monthly cost ascending, then by model name for consistent ordering
-                bottom_50_sorted = bottom_50_costs.sort_values(['monthly_cost', 'provider_model'], ascending=[True, True]).reset_index(drop=True)
-                
-                # Use plotly express instead of go.Figure for proper ordering
-                fig_bottom = px.bar(
-                    bottom_50_sorted,
-                    x='provider_model',
-                    y='monthly_cost',
-                    color='provider',
-                    title='Least Expensive - Bottom 50',
-                    labels={'monthly_cost': 'Monthly Cost ($)', 'provider_model': 'Model'},
-                    text='monthly_cost'
-                )
-                
-                fig_bottom.update_traces(
-                    texttemplate='$%{text:.2f}',
-                    textposition='outside',
-                    hovertemplate='<b>%{x}</b><br>Monthly Cost: $%{y:.2f}<extra></extra>'
-                )
-                
-                fig_bottom.update_layout(
-                    xaxis_tickangle=-45,
-                    height=600,
-                    showlegend=False,
-                    xaxis_title='Model',
-                    yaxis_title='Monthly Cost ($)'
-                )
-                
-                st.plotly_chart(fig_bottom, use_container_width=True)
+        # Single chart for all models
+        if not all_costs.empty:
+            # Data already sorted by SQL, no need for Python sorting
+            all_sorted = all_costs.reset_index(drop=True)
+            
+            
+            # Create horizontal bar chart with provider colors
+            fig = px.bar(
+                all_sorted,
+                y='provider_model',
+                x='monthly_cost',
+                color='provider',
+                orientation='h',
+                title=f'Monthly Cost for All Selected Models ({len(all_sorted)} models)',
+                labels={'monthly_cost': 'Monthly Cost ($)', 'provider_model': 'Model'},
+                text='monthly_cost'
+            )
+            
+            fig.update_traces(
+                texttemplate='$%{text:.2f}',
+                textposition='outside',
+                textangle=0,
+                hovertemplate='<b>%{y}</b><br>Monthly Cost: $%{x:.2f}<br>Provider: %{customdata}<extra></extra>',
+                customdata=all_sorted['provider']
+            )
+            
+            # Calculate dynamic height based on number of models
+            chart_height = max(600, len(all_sorted) * 25)
+            
+            fig.update_layout(
+                height=chart_height,
+                showlegend=True,
+                xaxis_title='Monthly Cost ($)',
+                yaxis_title='Model',
+                yaxis={'categoryorder': 'array', 'categoryarray': all_sorted['provider_model'].tolist()[::-1]}
+            )
+            
+            st.plotly_chart(fig, width='stretch')
+        else:
+            st.warning("No models match the current filters.")
         
 except Exception as e:
     st.error(f"Error generating cost analysis: {e}")
